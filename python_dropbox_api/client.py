@@ -1,7 +1,8 @@
+import asyncio
 from collections.abc import AsyncIterator, Callable
 import json
 
-from aiohttp import ClientResponse
+from aiohttp import ClientConnectionError, ClientResponse
 
 from .auth import Auth
 from .exceptions import (
@@ -20,6 +21,10 @@ from .models import (
 
 DROPBOX_API_BASE_URL = "https://api.dropboxapi.com"
 CONTENT_API_BASE_URL = "https://content.dropboxapi.com"
+
+# Checks for the file if the response to finishing an upload is lost
+FINISH_CHECK_ATTEMPTS = 5
+FINISH_CHECK_INTERVAL = 30  # seconds
 
 
 def parse_property_groups(property_groups: list[dict]) -> list[PropertyGroup]:
@@ -426,13 +431,33 @@ class DropboxAPIClient:
             "Content-Type": "application/octet-stream",
         }
 
-        # Send empty data for finish request
-        async with self._websession.post(
-            f"{content_api_url}/2/files/upload_session/finish",
-            headers=headers,
-            data=b"",
-        ) as response:
-            await handle_common_errors(response)
+        try:
+            # Send empty data for finish request
+            async with self._websession.post(
+                f"{content_api_url}/2/files/upload_session/finish",
+                headers=headers,
+                data=b"",
+            ) as response:
+                await handle_common_errors(response)
+        except (TimeoutError, ClientConnectionError):
+            # Without a response we don't know if Dropbox stored the file
+            if not await self._is_stored(path, total_size):
+                raise
+
+    async def _is_stored(self, path: str, size: int) -> bool:
+        """Return if Dropbox has a file of the given size at the path.
+
+        Dropbox may still be storing the file, so check more than once.
+        """
+        for attempt in range(FINISH_CHECK_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(FINISH_CHECK_INTERVAL)
+            try:
+                file = await self.get_metadata(path)
+            except (DropboxFileOrFolderNotFoundException, DropboxUnknownException):
+                continue
+            return file.size == size
+        return False
 
     async def download_file(self, path: str) -> AsyncIterator[bytes]:
         """Download a file from Dropbox as an async byte stream.
