@@ -67,6 +67,7 @@ class FileOrFolderInfo:
     name: str
     size: int | None
     property_groups: list[PropertyGroup] | None
+    content_hash: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
