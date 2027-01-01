@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable
+import hashlib
 import json
 
 from aiohttp import ClientConnectionError, ClientResponse
@@ -25,6 +26,20 @@ CONTENT_API_BASE_URL = "https://content.dropboxapi.com"
 # Checks for the file if the response to finishing an upload is lost
 FINISH_CHECK_ATTEMPTS = 5
 FINISH_CHECK_INTERVAL = 30  # seconds
+
+CONTENT_HASH_BLOCK_SIZE = 4 * 1024 * 1024
+
+
+def hash_blocks(data: bytes) -> bytes:
+    """Return the joined hashes of the blocks Dropbox splits the data into.
+
+    The content hash of a file is the hash of the joined hashes of all its blocks,
+    see https://www.dropbox.com/developers/reference/content-hash.
+    """
+    return b"".join(
+        hashlib.sha256(data[start : start + CONTENT_HASH_BLOCK_SIZE]).digest()
+        for start in range(0, len(data), CONTENT_HASH_BLOCK_SIZE)
+    )
 
 
 def parse_property_groups(property_groups: list[dict]) -> list[PropertyGroup]:
@@ -227,6 +242,7 @@ class DropboxAPIClient:
                     size=response_json["size"]
                     if response_json[".tag"] == "file"
                     else None,
+                    content_hash=response_json.get("content_hash"),
                     property_groups=parse_property_groups(
                         response_json["property_groups"]
                     )
@@ -284,6 +300,10 @@ class DropboxAPIClient:
         offset = 0
         is_first_chunk = True
 
+        # The chunk size is a multiple of the hash block size, so that the blocks
+        # of each chunk can be hashed on their own
+        content_hash = hashlib.sha256()
+
         # Buffer to accumulate chunks until we have enough for a full chunk
         buffer = b""
 
@@ -294,6 +314,7 @@ class DropboxAPIClient:
             while len(buffer) >= chunk_size:
                 chunk_data = buffer[:chunk_size]
                 buffer = buffer[chunk_size:]
+                content_hash.update(await asyncio.to_thread(hash_blocks, chunk_data))
 
                 if is_first_chunk:
                     # Start upload session with first chunk
@@ -313,6 +334,7 @@ class DropboxAPIClient:
 
         # Handle remaining data in buffer (final partial chunk)
         if buffer:
+            content_hash.update(await asyncio.to_thread(hash_blocks, buffer))
             if is_first_chunk:
                 # If this is the only chunk, start session with it
                 session_id = await self._start_upload_session(content_api_url, buffer)
@@ -332,7 +354,12 @@ class DropboxAPIClient:
 
         # Finish upload session
         await self._finish_upload_session(
-            content_api_url, session_id, offset, path, property_groups
+            content_api_url,
+            session_id,
+            offset,
+            path,
+            content_hash.hexdigest(),
+            property_groups,
         )
 
     async def _start_upload_session(
@@ -390,6 +417,7 @@ class DropboxAPIClient:
         session_id: str,
         total_size: int,
         path: str,
+        content_hash: str,
         property_groups: list[PropertyGroup] | None = None,
     ) -> None:
         """Finish an upload session."""
@@ -441,11 +469,11 @@ class DropboxAPIClient:
                 await handle_common_errors(response)
         except (TimeoutError, ClientConnectionError):
             # Without a response we don't know if Dropbox stored the file
-            if not await self._is_stored(path, total_size):
+            if not await self._is_stored(path, content_hash):
                 raise
 
-    async def _is_stored(self, path: str, size: int) -> bool:
-        """Return if Dropbox has a file of the given size at the path.
+    async def _is_stored(self, path: str, content_hash: str) -> bool:
+        """Return if Dropbox has a file with the given content at the path.
 
         Dropbox may still be storing the file, so check more than once.
         """
@@ -456,7 +484,7 @@ class DropboxAPIClient:
                 file = await self.get_metadata(path)
             except (DropboxFileOrFolderNotFoundException, DropboxUnknownException):
                 continue
-            return file.size == size
+            return file.content_hash == content_hash
         return False
 
     async def download_file(self, path: str) -> AsyncIterator[bytes]:
